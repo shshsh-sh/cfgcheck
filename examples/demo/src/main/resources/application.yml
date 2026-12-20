@@ -1,0 +1,12 @@
+payment:
+  timeout: 3000
+  retry-count: 3
+app:
+  pool-size: 10
+  timeout-ms: 5000
+cache:
+  mode: read-through
+feature:
+  new-checkout: true
+legacy:
+  gateway: https://pay.example.com
