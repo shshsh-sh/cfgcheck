@@ -1,177 +1,413 @@
 package cfgcheck;
 
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.Set;
 import pascal.taie.World;
-import pascal.taie.ir.IR;
-import pascal.taie.ir.exp.InvokeDynamic;
-import pascal.taie.ir.exp.InvokeExp;
-import pascal.taie.ir.exp.Var;
-import pascal.taie.ir.proginfo.MethodRef;
-import pascal.taie.ir.stmt.Copy;
-import pascal.taie.ir.stmt.Invoke;
-import pascal.taie.ir.stmt.Stmt;
 import pascal.taie.language.annotation.Annotation;
+import pascal.taie.language.annotation.ArrayElement;
+import pascal.taie.language.annotation.ClassElement;
 import pascal.taie.language.annotation.Element;
 import pascal.taie.language.annotation.StringElement;
+import pascal.taie.language.classes.ClassHierarchy;
 import pascal.taie.language.classes.JClass;
 import pascal.taie.language.classes.JField;
 import pascal.taie.language.classes.JMethod;
+import pascal.taie.language.generics.ClassTypeGSignature;
+import pascal.taie.language.generics.ReferenceTypeGSignature;
+import pascal.taie.language.generics.TypeArgument;
+import pascal.taie.language.type.ArrayType;
 import pascal.taie.language.type.ClassType;
+import pascal.taie.language.type.PrimitiveType;
+import pascal.taie.language.type.Type;
 
 /**
- * 从 Tai-e 的 World 里抽取所有"读取配置键"的位置：
+ * 代码侧多源配置键读取点统一抽取器。
  *
+ * <p>覆盖范围：
  * <ol>
- *   <li>注解：{@code @Value("${k:default}")}、{@code @ConfigurationProperties(prefix=...)}；</li>
- *   <li>API：{@code Environment.getProperty} / {@code System.getProperty} /
- *       {@code System.getenv} / {@code Properties.getProperty}；</li>
- *   <li>自定义读取器（{@code --api Class.method} 白名单），用过程间摘要处理包装器。</li>
+ *   <li>{@code @Value}：支持单串多占位符、{@code :} 默认值、{@code ${k1:${k2:def}}} 嵌套回退递归提取，
+ *       以及 {@code ${app.${region}.timeout}} 动态内嵌占位符精确模式提取（{@code app.*.timeout}）；</li>
+ *   <li>{@code @ConfigurationProperties}：覆盖类、Record、{@code @Bean} 方法及
+ *       {@code @EnableConfigurationProperties}，递归展开嵌套 POJO、{@code List<T>}/数组（{@code [*]}）
+ *       与 {@code Map<String, V>}（{@code .*}）；</li>
+ *   <li>{@code @ConditionalOnProperty}：提取 {@code prefix} + {@code name/value} 数组并赋予条件缺省语义；</li>
+ *   <li>{@link InterSummaryEngine}：CHA 调用图 + Tarjan SCC 过程间多态摘要提取
+ *       （{@code Environment}、{@code Binder}、外部键源与 {@code --api} 白名单）。</li>
  * </ol>
  */
 public final class KeyExtractor {
 
-    private static final String VALUE = "org.springframework.beans.factory.annotation.Value";
-    private static final String CONFIG_PROPS =
+    private static final String VALUE_ANN =
+            "org.springframework.beans.factory.annotation.Value";
+    private static final String CONFIG_PROPS_ANN =
             "org.springframework.boot.context.properties.ConfigurationProperties";
+    private static final String ENABLE_CONFIG_PROPS_ANN =
+            "org.springframework.boot.context.properties.EnableConfigurationProperties";
+    private static final String CONDITIONAL_ON_PROP_ANN =
+            "org.springframework.boot.autoconfigure.condition.ConditionalOnProperty";
 
-    private static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{");
+    private static final int MAX_NESTED_POJO_DEPTH = 5;
 
-    private final List<KeyRead> reads = new ArrayList<>();
+    private static final Set<String> SCALAR_CLASS_TYPES = Set.of(
+            "java.lang.String", "java.lang.CharSequence",
+            "java.lang.Boolean", "java.lang.Byte", "java.lang.Short",
+            "java.lang.Integer", "java.lang.Long", "java.lang.Float",
+            "java.lang.Double", "java.lang.Character",
+            "java.math.BigDecimal", "java.math.BigInteger",
+            "java.time.Duration", "java.time.Period", "java.time.Instant",
+            "java.time.LocalDate", "java.time.LocalTime", "java.time.LocalDateTime",
+            "java.net.URI", "java.net.URL", "java.io.File", "java.nio.file.Path",
+            "java.nio.charset.Charset", "java.util.Locale", "java.util.UUID",
+            "java.util.regex.Pattern", "java.lang.Class", "java.lang.Object",
+            "org.springframework.util.unit.DataSize",
+            "org.springframework.core.io.Resource"
+    );
+
     private final List<String> customApis;
-    private final Map<JMethod, ConstStrings> constCache = new HashMap<>();
+    private final List<KeyRead> reads = new ArrayList<>();
+    private final Set<String> dedup = new LinkedHashSet<>();
 
     public KeyExtractor(List<String> customApis) {
         this.customApis = customApis == null ? List.of() : List.copyOf(customApis);
     }
 
     public List<KeyRead> extract() {
-        List<JMethod> methods = new ArrayList<>();
-        for (JClass clazz : World.get().getClassHierarchy().applicationClasses().toList()) {
-            extractAnnotations(clazz);
-            for (JMethod m : clazz.getDeclaredMethods()) {
-                if (m.isAbstract() || m.isNative()) {
-                    continue;
-                }
-                if (m.getIR() == null) {
-                    continue;
-                }
-                methods.add(m);
-            }
+        List<JClass> appClasses = World.get().getClassHierarchy().applicationClasses().toList();
+        Set<JClass> expandedPropsClasses = new LinkedHashSet<>();
+
+        for (JClass clazz : appClasses) {
+            extractClassAnnotations(clazz, expandedPropsClasses);
         }
-        extractCalls(methods);
+
+        // 运行 CHA + Tarjan SCC 过程间分析，同时接收 Binder.bind(prefix, FooProps.class) 展开回调
+        InterSummaryEngine engine = new InterSummaryEngine(appClasses, customApis);
+        List<KeyRead> callReads = engine.run((targetClass, prefix, loc, primaryClass, line) ->
+                expandConfigProperties(targetClass, prefix, loc, primaryClass, line,
+                        KeyRead.Kind.BINDER, new LinkedHashSet<>(), 0));
+        for (KeyRead kr : callReads) {
+            addRead(kr);
+        }
         return reads;
     }
 
     // =====================================================================
-    // 注解
+    // 1. 类、字段、方法与参数级注解提取
     // =====================================================================
 
-    private void extractAnnotations(JClass clazz) {
-        Annotation cp = clazz.getAnnotation(CONFIG_PROPS);
-        if (cp != null) {
-            String prefix = stringElement(cp, "prefix");
-            if (prefix == null) {
-                prefix = stringElement(cp, "value");
-            }
-            if (prefix != null) {
-                expandConfigProperties(clazz, prefix, clazz.getName());
+    private void extractClassAnnotations(JClass clazz, Set<JClass> expandedPropsClasses) {
+        String className = clazz.getName();
+
+        // @ConfigurationProperties on class
+        Annotation cp = findAnnotationBySuffix(clazz.getAnnotations(), CONFIG_PROPS_ANN, "ConfigurationProperties");
+        if (cp != null && expandedPropsClasses.add(clazz)) {
+            String prefix = firstNonNull(stringElement(cp, "prefix"), stringElement(cp, "value"), "");
+            expandConfigProperties(clazz, prefix, className, className, 1,
+                    KeyRead.Kind.CONFIG_PROPERTIES, new LinkedHashSet<>(), 0);
+        }
+
+        // @EnableConfigurationProperties({FooProps.class, ...})
+        Annotation enableCp = findAnnotationBySuffix(
+                clazz.getAnnotations(), ENABLE_CONFIG_PROPS_ANN, "EnableConfigurationProperties");
+        if (enableCp != null) {
+            for (JClass target : classListElement(enableCp, "value")) {
+                Annotation targetCp = findAnnotationBySuffix(
+                        target.getAnnotations(), CONFIG_PROPS_ANN, "ConfigurationProperties");
+                if (targetCp != null && expandedPropsClasses.add(target)) {
+                    String prefix = firstNonNull(
+                            stringElement(targetCp, "prefix"), stringElement(targetCp, "value"), "");
+                    expandConfigProperties(target, prefix, target.getName(), target.getName(), 1,
+                            KeyRead.Kind.CONFIG_PROPERTIES, new LinkedHashSet<>(), 0);
+                }
             }
         }
-        for (JField field : clazz.getDeclaredFields()) {
-            Annotation value = field.getAnnotation(VALUE);
-            if (value != null) {
-                parseValueAnnotation(value, clazz.getName() + "#" + field.getName());
+
+        // @ConditionalOnProperty on class
+        Annotation condClass = findAnnotationBySuffix(
+                clazz.getAnnotations(), CONDITIONAL_ON_PROP_ANN, "ConditionalOnProperty");
+        if (condClass != null) {
+            extractConditionalOnProperty(condClass, className, className, 1);
+        }
+
+        // Fields (including inherited application superclass fields)
+        for (JField field : collectInstanceAndDeclaredFields(clazz, false)) {
+            Annotation val = findAnnotationBySuffix(field.getAnnotations(), VALUE_ANN, "Value");
+            if (val != null) {
+                parseValueAnnotation(val, className + "#" + field.getName(), className, 1);
             }
         }
+
+        // Methods & constructor/method parameters
         for (JMethod method : clazz.getDeclaredMethods()) {
-            Annotation value = method.getAnnotation(VALUE);
-            if (value != null) {
-                parseValueAnnotation(value,
-                        clazz.getName() + "#" + method.getName());
+            String methodLoc = className + "#" + method.getName();
+            int methodLine = firstStmtLine(method);
+
+            Annotation mVal = findAnnotationBySuffix(method.getAnnotations(), VALUE_ANN, "Value");
+            if (mVal != null) {
+                parseValueAnnotation(mVal, methodLoc, className, methodLine);
             }
-            Annotation methodCp = method.getAnnotation(CONFIG_PROPS);
-            if (methodCp != null && method.getReturnType() instanceof ClassType ct) {
-                String prefix = stringElement(methodCp, "prefix");
-                if (prefix == null) {
-                    prefix = stringElement(methodCp, "value");
-                }
-                JClass target = ct.getJClass();
-                if (prefix != null && target != null) {
-                    expandConfigProperties(target, prefix,
-                            clazz.getName() + "#" + method.getName());
-                }
+
+            Annotation mCond = findAnnotationBySuffix(
+                    method.getAnnotations(), CONDITIONAL_ON_PROP_ANN, "ConditionalOnProperty");
+            if (mCond != null) {
+                extractConditionalOnProperty(mCond, methodLoc, className, methodLine);
             }
+
+            // @Bean @ConfigurationProperties(prefix = "...") TargetType foo()
+            Annotation mCp = findAnnotationBySuffix(
+                    method.getAnnotations(), CONFIG_PROPS_ANN, "ConfigurationProperties");
+            if (mCp != null && method.getReturnType() instanceof ClassType ct && ct.getJClass() != null) {
+                String prefix = firstNonNull(stringElement(mCp, "prefix"), stringElement(mCp, "value"), "");
+                expandConfigProperties(ct.getJClass(), prefix, methodLoc, className, methodLine,
+                        KeyRead.Kind.CONFIG_PROPERTIES, new LinkedHashSet<>(), 0);
+            }
+
             for (int i = 0; i < method.getParamCount(); i++) {
-                Annotation paramValue = method.getParamAnnotation(i, VALUE);
-                if (paramValue != null) {
-                    parseValueAnnotation(paramValue,
-                            clazz.getName() + "#" + method.getName() + "#param" + i);
+                Annotation pVal = findAnnotationBySuffix(
+                        method.getParamAnnotations(i), VALUE_ANN, "Value");
+                if (pVal != null) {
+                    parseValueAnnotation(pVal, methodLoc + "#param" + i, className, methodLine);
                 }
             }
         }
     }
 
-    /** {@code @ConfigurationProperties(prefix="app.db")} + 类的字段 → 一组键。 */
-    private void expandConfigProperties(JClass clazz, String prefix, String location) {
-        for (JField field : clazz.getDeclaredFields()) {
-            if (field.isStatic()) {
-                continue;
-            }
-            String name = field.getName();
-            if (name.startsWith("$") || name.startsWith("this$")) {
-                continue;
-            }
-            String key = prefix.isEmpty()
-                    ? RelaxedNames.toKebab(name)
-                    : prefix + "." + RelaxedNames.toKebab(name);
-            reads.add(new KeyRead(key, StrVal.of(key),
-                    KeyRead.Kind.CONFIG_PROPERTIES, false, location));
-        }
-    }
+    // =====================================================================
+    // 2. @ConfigurationProperties 递归泛型与嵌套 POJO 展开
+    // =====================================================================
 
-    private void parseValueAnnotation(Annotation annotation, String location) {
-        String text = stringElement(annotation, "value");
-        if (text == null) {
+    private void expandConfigProperties(JClass clazz,
+                                        String prefix,
+                                        String location,
+                                        String primaryClass,
+                                        int lineNumber,
+                                        KeyRead.Kind kind,
+                                        Set<JClass> activeStack,
+                                        int depth) {
+        if (clazz == null || depth > MAX_NESTED_POJO_DEPTH || !activeStack.add(clazz)) {
             return;
         }
-        for (String body : placeholders(text)) {
-            if (body.indexOf('{') >= 0 || body.indexOf('$') >= 0) {
-                // 嵌套占位符 ${app.${region}.timeout}：静态不可判定
-                reads.add(new KeyRead(body, StrVal.top(),
-                        KeyRead.Kind.UNKNOWN, false, location));
-                continue;
+        try {
+            String cleanPrefix = stripTrailingDots(prefix == null ? "" : prefix.trim());
+            for (JField field : collectInstanceAndDeclaredFields(clazz, true)) {
+                String fieldName = field.getName();
+                if (fieldName.startsWith("$") || fieldName.startsWith("this$")) {
+                    continue;
+                }
+                String segment = RelaxedNames.toKebab(fieldName);
+                String fullKey = cleanPrefix.isEmpty() ? segment : cleanPrefix + "." + segment;
+                expandFieldType(field, fullKey, location, primaryClass, lineNumber,
+                        kind, activeStack, depth);
             }
-            String key = body;
-            boolean hasDefault = false;
-            int colon = body.indexOf(':');
-            if (colon >= 0) {
-                key = body.substring(0, colon);
-                hasDefault = true;
-            }
-            key = key.trim();
-            if (key.isEmpty()) {
-                continue;
-            }
-            reads.add(new KeyRead(key, StrVal.of(key),
-                    KeyRead.Kind.VALUE, hasDefault, location));
+        } finally {
+            activeStack.remove(clazz);
         }
     }
 
-    /** 取出字符串里的 ${...} 内容（支持嵌套括号，嵌套的整段返回）。 */
-    static List<String> placeholders(String text) {
+    private void expandFieldType(JField field,
+                                 String fullKey,
+                                 String location,
+                                 String primaryClass,
+                                 int lineNumber,
+                                 KeyRead.Kind kind,
+                                 Set<JClass> activeStack,
+                                 int depth) {
+        Type type = field.getType();
+        if (isScalarType(type)) {
+            addRead(new KeyRead(fullKey, StrVal.of(fullKey), kind, false, location, primaryClass, lineNumber));
+            return;
+        }
+
+        // 数组类型 E[]
+        if (type instanceof ArrayType at) {
+            Type elemType = at.baseType();
+            if (elemType instanceof ClassType ect && isExpandablePojo(ect.getJClass())) {
+                expandConfigProperties(ect.getJClass(), fullKey + "[*]", location, primaryClass,
+                        lineNumber, kind, activeStack, depth + 1);
+            } else {
+                addRead(new KeyRead(fullKey, StrVal.of(fullKey), kind, false, location, primaryClass, lineNumber));
+            }
+            return;
+        }
+
+        if (type instanceof ClassType ct) {
+            String rawName = ct.getName();
+
+            // List<E> / Set<E> / Collection<E>
+            if (isListOrSetType(rawName)) {
+                JClass elemClass = resolveGenericTypeArg(field.getGSignature(), 0);
+                if (isExpandablePojo(elemClass)) {
+                    expandConfigProperties(elemClass, fullKey + "[*]", location, primaryClass,
+                            lineNumber, kind, activeStack, depth + 1);
+                } else {
+                    addRead(new KeyRead(fullKey, StrVal.of(fullKey), kind, false,
+                            location, primaryClass, lineNumber));
+                }
+                return;
+            }
+
+            // Map<K, V> / Properties
+            if (isMapType(rawName)) {
+                JClass valClass = resolveGenericTypeArg(field.getGSignature(), 1);
+                if (isExpandablePojo(valClass)) {
+                    // 收集嵌套 POJO 子键后缀（如 .url / .timeout），构造 fullKey.*.subKey 模式
+                    List<String> leafSuffixes = collectRelativeLeafKeys(valClass, new LinkedHashSet<>(), 0);
+                    if (!leafSuffixes.isEmpty()) {
+                        for (String sub : leafSuffixes) {
+                            StrVal pat = StrVal.pattern(fullKey + ".", "." + sub);
+                            addRead(new KeyRead(pat.text(), pat, kind, false,
+                                    location, primaryClass, lineNumber));
+                        }
+                        return;
+                    }
+                }
+                StrVal mapPrefix = StrVal.prefix(fullKey + ".");
+                addRead(new KeyRead(mapPrefix.text(), mapPrefix, kind, false,
+                        location, primaryClass, lineNumber));
+                return;
+            }
+
+            // 嵌套应用 POJO 类（如 DataSourceProps.Pool）
+            JClass fieldClass = ct.getJClass();
+            if (isExpandablePojo(fieldClass)) {
+                expandConfigProperties(fieldClass, fullKey, location, primaryClass,
+                        lineNumber, kind, activeStack, depth + 1);
+                return;
+            }
+        }
+
+        addRead(new KeyRead(fullKey, StrVal.of(fullKey), kind, false, location, primaryClass, lineNumber));
+    }
+
+    private List<String> collectRelativeLeafKeys(JClass pojo, Set<JClass> seen, int depth) {
+        if (pojo == null || depth > 3 || !seen.add(pojo)) {
+            return List.of();
+        }
+        List<String> leaves = new ArrayList<>();
+        try {
+            for (JField f : collectInstanceAndDeclaredFields(pojo, true)) {
+                String fn = f.getName();
+                if (fn.startsWith("$") || fn.startsWith("this$")) {
+                    continue;
+                }
+                String seg = RelaxedNames.toKebab(fn);
+                if (f.getType() instanceof ClassType ct && isExpandablePojo(ct.getJClass())) {
+                    for (String sub : collectRelativeLeafKeys(ct.getJClass(), seen, depth + 1)) {
+                        leaves.add(seg + "." + sub);
+                    }
+                } else {
+                    leaves.add(seg);
+                }
+            }
+        } finally {
+            seen.remove(pojo);
+        }
+        return leaves;
+    }
+
+    // =====================================================================
+    // 3. @Value 与 @ConditionalOnProperty 解析
+    // =====================================================================
+
+    private void parseValueAnnotation(Annotation annotation, String location,
+                                      String primaryClass, int lineNumber) {
+        String text = stringElement(annotation, "value");
+        if (text == null || text.isEmpty()) {
+            return;
+        }
+        extractPlaceholdersFromText(text, location, primaryClass, lineNumber);
+    }
+
+    private void extractPlaceholdersFromText(String text, String location,
+                                             String primaryClass, int lineNumber) {
+        for (String body : topLevelPlaceholders(text)) {
+            int colon = findTopLevelColon(body);
+            String keyExpr = colon >= 0 ? body.substring(0, colon).trim() : body.trim();
+            String defaultExpr = colon >= 0 ? body.substring(colon + 1) : null;
+            boolean hasDefault = colon >= 0;
+
+            if (!keyExpr.isEmpty()) {
+                if (keyExpr.contains("${")) {
+                    // 动态内嵌占位符（如 app.${region}.timeout）：精确提取前后缀模式 app.*.timeout，同时递归提取内层键（如 region）
+                    StrVal dynPattern = placeholderExprToPattern(keyExpr);
+                    addRead(new KeyRead(keyExpr, dynPattern, KeyRead.Kind.UNKNOWN, hasDefault,
+                            location, primaryClass, lineNumber));
+                    extractPlaceholdersFromText(keyExpr, location, primaryClass, lineNumber);
+                } else if (keyExpr.indexOf('{') >= 0 || keyExpr.indexOf('$') >= 0) {
+                    addRead(new KeyRead(keyExpr, StrVal.top(), KeyRead.Kind.UNKNOWN, hasDefault,
+                            location, primaryClass, lineNumber));
+                } else {
+                    addRead(new KeyRead(keyExpr, StrVal.of(keyExpr), KeyRead.Kind.VALUE, hasDefault,
+                            location, primaryClass, lineNumber));
+                }
+            }
+
+            // 递归解析默认值中嵌套的回退占位符（例如 ${app.new-key:${app.old-key:100}}）
+            if (defaultExpr != null && defaultExpr.contains("${")) {
+                extractPlaceholdersFromText(defaultExpr, location, primaryClass, lineNumber);
+            }
+        }
+    }
+
+    /** 将形如 {@code app.${region}.timeout} 的内嵌占位符表达式折叠为单通配抽象值 {@code PATTERN("app.", ".timeout")}。 */
+    static StrVal placeholderExprToPattern(String expr) {
+        StrVal acc = StrVal.of("");
+        int i = 0;
+        StringBuilder lit = new StringBuilder();
+        while (i < expr.length()) {
+            if (i + 1 < expr.length() && expr.charAt(i) == '$' && expr.charAt(i + 1) == '{') {
+                acc = StrVal.concat(acc, StrVal.of(lit.toString()));
+                lit.setLength(0);
+                int depth = 1;
+                int j = i + 2;
+                while (j < expr.length() && depth > 0) {
+                    char c = expr.charAt(j++);
+                    if (c == '{') {
+                        depth++;
+                    } else if (c == '}') {
+                        depth--;
+                    }
+                }
+                acc = StrVal.concat(acc, StrVal.top());
+                i = j;
+            } else {
+                lit.append(expr.charAt(i++));
+            }
+        }
+        return StrVal.concat(acc, StrVal.of(lit.toString()));
+    }
+
+    /** 查找顶层（不在嵌套 {@code ${...}} 大括号内部）的首个冒号分隔符位置。 */
+    static int findTopLevelColon(String body) {
+        int depth = 0;
+        for (int i = 0; i < body.length(); i++) {
+            char c = body.charAt(i);
+            if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth = Math.max(0, depth - 1);
+            } else if (c == ':' && depth == 0) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** 提取文本中所有顶层 {@code ${...}} 的内部内容（平衡大括号，完整保留内部嵌套结构）。 */
+    static List<String> topLevelPlaceholders(String text) {
         List<String> out = new ArrayList<>();
-        Matcher m = PLACEHOLDER.matcher(text);
-        int from = 0;
-        while (m.find(from)) {
-            int start = m.end();
+        int i = 0;
+        while (i + 1 < text.length()) {
+            int idx = text.indexOf("${", i);
+            if (idx < 0) {
+                break;
+            }
+            int start = idx + 2;
             int depth = 0;
-            StringBuilder sb = new StringBuilder();
             int j = start;
+            StringBuilder sb = new StringBuilder();
             for (; j < text.length(); j++) {
                 char c = text.charAt(j);
                 if (c == '{') {
@@ -188,9 +424,140 @@ public final class KeyExtractor {
                 }
             }
             out.add(sb.toString());
-            from = Math.min(j + 1, text.length());
+            i = Math.min(j + 1, text.length());
         }
         return out;
+    }
+
+    private void extractConditionalOnProperty(Annotation ann, String location,
+                                              String primaryClass, int lineNumber) {
+        String prefix = stripTrailingDots(firstNonNull(stringElement(ann, "prefix"), ""));
+        List<String> names = new ArrayList<>();
+        names.addAll(stringArrayElement(ann, "name"));
+        names.addAll(stringArrayElement(ann, "value"));
+        for (String n : names) {
+            String trimmed = n.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            String fullKey = prefix.isEmpty() ? trimmed : prefix + "." + trimmed;
+            // @ConditionalOnProperty 属于特性开关（缺失时默认不装配或按 matchIfMissing 处理），记为 hasDefault = true
+            addRead(new KeyRead(fullKey, StrVal.of(fullKey),
+                    KeyRead.Kind.CONDITIONAL_ON_PROPERTY, true, location, primaryClass, lineNumber));
+        }
+    }
+
+    // =====================================================================
+    // 4. 类型与注解元数据辅助方法
+    // =====================================================================
+
+    private static List<JField> collectInstanceAndDeclaredFields(JClass clazz, boolean instanceOnly) {
+        List<JField> result = new ArrayList<>();
+        Set<String> seenNames = new LinkedHashSet<>();
+        JClass cur = clazz;
+        int guard = 0;
+        while (cur != null && cur.isApplication() && guard++ < 8) {
+            for (JField f : cur.getDeclaredFields()) {
+                if (instanceOnly && f.isStatic()) {
+                    continue;
+                }
+                if (seenNames.add(f.getName())) {
+                    result.add(f);
+                }
+            }
+            cur = cur.getSuperClass();
+        }
+        return result;
+    }
+
+    private static boolean isScalarType(Type type) {
+        if (type instanceof PrimitiveType) {
+            return true;
+        }
+        if (type instanceof ClassType ct) {
+            if (SCALAR_CLASS_TYPES.contains(ct.getName())) {
+                return true;
+            }
+            JClass jc = ct.getJClass();
+            if (jc != null && jc.getSuperClass() != null
+                    && "java.lang.Enum".equals(jc.getSuperClass().getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isListOrSetType(String className) {
+        return className.equals("java.util.List")
+                || className.equals("java.util.ArrayList")
+                || className.equals("java.util.Set")
+                || className.equals("java.util.LinkedHashSet")
+                || className.equals("java.util.Collection");
+    }
+
+    private static boolean isMapType(String className) {
+        return className.equals("java.util.Map")
+                || className.equals("java.util.LinkedHashMap")
+                || className.equals("java.util.HashMap")
+                || className.equals("java.util.SortedMap")
+                || className.equals("java.util.Properties");
+    }
+
+    private static boolean isExpandablePojo(JClass jc) {
+        if (jc == null || !jc.isApplication() || jc.isInterface() || jc.isAbstract()) {
+            return false;
+        }
+        if (SCALAR_CLASS_TYPES.contains(jc.getName())) {
+            return false;
+        }
+        if (jc.getSuperClass() != null && "java.lang.Enum".equals(jc.getSuperClass().getName())) {
+            return false;
+        }
+        return jc.getDeclaredFields().stream().anyMatch(f -> !f.isStatic() && !f.getName().startsWith("$"));
+    }
+
+    private static JClass resolveGenericTypeArg(ReferenceTypeGSignature gsig, int argIndex) {
+        if (!(gsig instanceof ClassTypeGSignature cgs) || cgs.getSignatures().isEmpty()) {
+            return null;
+        }
+        var lastSeg = cgs.getSignatures().get(cgs.getSignatures().size() - 1);
+        List<TypeArgument> typeArgs = lastSeg.typeArgs();
+        if (argIndex < 0 || argIndex >= typeArgs.size()) {
+            return null;
+        }
+        ReferenceTypeGSignature inner = typeArgs.get(argIndex).getGSignature();
+        if (!(inner instanceof ClassTypeGSignature innerCls) || innerCls.getSignatures().isEmpty()) {
+            return null;
+        }
+        String pkg = innerCls.getPackageName();
+        StringBuilder fqcn = new StringBuilder();
+        if (pkg != null && !pkg.isEmpty()) {
+            fqcn.append(pkg).append('.');
+        }
+        for (int i = 0; i < innerCls.getSignatures().size(); i++) {
+            if (i > 0) {
+                fqcn.append('$');
+            }
+            fqcn.append(innerCls.getSignatures().get(i).className());
+        }
+        ClassHierarchy ch = World.get().getClassHierarchy();
+        JClass found = ch.getClass(fqcn.toString());
+        if (found == null && fqcn.indexOf("$") >= 0) {
+            found = ch.getClass(fqcn.toString().replace('$', '.'));
+        }
+        return found;
+    }
+
+    private static Annotation findAnnotationBySuffix(Collection<Annotation> annotations,
+                                                     String exactFqcn,
+                                                     String simpleSuffix) {
+        for (Annotation a : annotations) {
+            String t = a.getType();
+            if (t.equals(exactFqcn) || t.endsWith("." + simpleSuffix)) {
+                return a;
+            }
+        }
+        return null;
     }
 
     private static String stringElement(Annotation annotation, String name) {
@@ -201,170 +568,85 @@ public final class KeyExtractor {
         return null;
     }
 
-    // =====================================================================
-    // API 调用 + 过程间摘要
-    // =====================================================================
-
-    private record Summary(int param, KeyRead.Kind kind, boolean hasDefault, String location) {
+    private static List<String> stringArrayElement(Annotation annotation, String name) {
+        Element e = annotation.getElement(name);
+        if (e instanceof StringElement se) {
+            return List.of(se.value());
+        }
+        if (e instanceof ArrayElement ae) {
+            List<String> out = new ArrayList<>();
+            for (Element item : ae.elements()) {
+                if (item instanceof StringElement se) {
+                    out.add(se.value());
+                }
+            }
+            return out;
+        }
+        return List.of();
     }
 
-    private void extractCalls(List<JMethod> methods) {
-        Map<JMethod, List<Summary>> summaries = new HashMap<>();
-
-        // 第 1 遍：方法内部直接读配置（参数依赖的记为摘要）
-        for (JMethod m : methods) {
-            IR ir = m.getIR();
-            ConstStrings cs = constStrings(m);
-            Map<Var, Var> aliases = copyAliases(ir);
-            for (Stmt s : ir.getStmts()) {
-                if (!(s instanceof Invoke invoke)) {
-                    continue;
-                }
-                KeyRead.Kind kind = classify(invoke);
-                if (kind == null) {
-                    continue;
-                }
-                Var arg = invoke.getInvokeExp().getArg(0);
-                StrVal value = cs.valueAt(s.getIndex(), arg);
-                String loc = location(m, s);
-                boolean hasDefault = hasDefaultArg(invoke, kind);
-                if (value.isConst()) {
-                    reads.add(new KeyRead(value.value(), value, kind, hasDefault, loc));
-                } else {
-                    int p = paramIndex(m, arg, aliases);
-                    if (p >= 0) {
-                        summaries.computeIfAbsent(m, k -> new ArrayList<>())
-                                .add(new Summary(p, kind, hasDefault, loc));
-                    } else {
-                        reads.add(new KeyRead(value.text(), value, kind, hasDefault, loc));
-                    }
+    private static List<JClass> classListElement(Annotation annotation, String name) {
+        Element e = annotation.getElement(name);
+        List<Element> items = new ArrayList<>();
+        if (e instanceof ClassElement) {
+            items.add(e);
+        } else if (e instanceof ArrayElement ae) {
+            items.addAll(ae.elements());
+        }
+        List<JClass> classes = new ArrayList<>();
+        for (Element item : items) {
+            if (item instanceof ClassElement ce) {
+                String desc = ce.classDescriptor();
+                String fqcn = descriptorToClassName(desc);
+                JClass jc = World.get().getClassHierarchy().getClass(fqcn);
+                if (jc != null) {
+                    classes.add(jc);
                 }
             }
         }
-
-        // 第 2 遍：把包装器摘要代进调用点，支持嵌套包装器（最多 4 轮）
-        for (int round = 0; round < 4 && !summaries.isEmpty(); round++) {
-            Map<JMethod, List<Summary>> next = new HashMap<>();
-            boolean produced = false;
-            for (JMethod m : methods) {
-                IR ir = m.getIR();
-                ConstStrings cs = constStrings(m);
-                Map<Var, Var> aliases = copyAliases(ir);
-                for (Stmt s : ir.getStmts()) {
-                    if (!(s instanceof Invoke invoke)) {
-                        continue;
-                    }
-                    if (invoke.getInvokeExp() instanceof InvokeDynamic) {
-                        continue;
-                    }
-                    JMethod target = invoke.getMethodRef().resolveNullable();
-                    if (target == null) {
-                        continue;
-                    }
-                    List<Summary> list = summaries.get(target);
-                    if (list == null) {
-                        continue;
-                    }
-                    for (Summary summary : list) {
-                        if (summary.param() >= invoke.getInvokeExp().getArgCount()) {
-                            continue;
-                        }
-                        Var arg = invoke.getInvokeExp().getArg(summary.param());
-                        StrVal value = cs.valueAt(s.getIndex(), arg);
-                        String loc = location(m, s) + " -> " + summary.location();
-                        if (value.isConst()) {
-                            reads.add(new KeyRead(value.value(), value, summary.kind(),
-                                    summary.hasDefault(), loc));
-                            produced = true;
-                        } else {
-                            int p = paramIndex(m, arg, aliases);
-                            if (p >= 0) {
-                                next.computeIfAbsent(m, k -> new ArrayList<>())
-                                        .add(new Summary(p, summary.kind(),
-                                                summary.hasDefault(), loc));
-                                produced = true;
-                            } else {
-                                reads.add(new KeyRead(value.text(), value, summary.kind(),
-                                        summary.hasDefault(), loc));
-                                produced = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if (!produced) {
-                break;
-            }
-            summaries = next;
-        }
+        return classes;
     }
 
-    private KeyRead.Kind classify(Invoke invoke) {
-        InvokeExp exp = invoke.getInvokeExp();
-        if (exp instanceof InvokeDynamic || exp.getArgCount() < 1) {
-            return null;
+    private static String descriptorToClassName(String desc) {
+        if (desc.startsWith("L") && desc.endsWith(";")) {
+            return desc.substring(1, desc.length() - 1).replace('/', '.');
         }
-        MethodRef ref = exp.getMethodRef();
-        if (ref == null) {
-            return null;
+        return desc.replace('/', '.');
+    }
+
+    private static int firstStmtLine(JMethod method) {
+        if (method.isAbstract() || method.isNative() || method.getIR() == null) {
+            return 1;
         }
-        String owner = ref.getDeclaringClass().getName();
-        String name = ref.getName();
-        if (owner.equals("java.lang.System")) {
-            if (name.equals("getProperty")) {
-                return KeyRead.Kind.SYSTEM_PROPERTY;
-            }
-            if (name.equals("getenv")) {
-                return KeyRead.Kind.SYSTEM_ENV;
+        for (var s : method.getIR().getStmts()) {
+            if (s.getLineNumber() > 0) {
+                return s.getLineNumber();
             }
         }
-        if ((name.equals("getProperty") || name.equals("getRequiredProperty"))
-                && owner.endsWith("Environment")) {
-            return KeyRead.Kind.ENVIRONMENT;
-        }
-        if (owner.equals("java.util.Properties") && name.equals("getProperty")) {
-            return KeyRead.Kind.PROPERTIES;
-        }
-        if (customApis.contains(owner + "." + name)) {
-            return KeyRead.Kind.CUSTOM;
-        }
-        return null;
+        return 1;
     }
 
-    private static boolean hasDefaultArg(Invoke invoke, KeyRead.Kind kind) {
-        return kind == KeyRead.Kind.ENVIRONMENT && invoke.getInvokeExp().getArgCount() >= 2;
+    private static String stripTrailingDots(String s) {
+        int end = s.length();
+        while (end > 0 && s.charAt(end - 1) == '.') {
+            end--;
+        }
+        return s.substring(0, end);
     }
 
-    private ConstStrings constStrings(JMethod method) {
-        return constCache.computeIfAbsent(method, m -> new ConstStrings(m.getIR()));
-    }
-
-    private static Map<Var, Var> copyAliases(IR ir) {
-        Map<Var, Var> aliases = new HashMap<>();
-        for (Stmt s : ir.getStmts()) {
-            if (s instanceof Copy copy) {
-                aliases.put(copy.getLValue(), copy.getRValue());
+    private static String firstNonNull(String... vals) {
+        for (String v : vals) {
+            if (v != null) {
+                return v;
             }
         }
-        return aliases;
+        return "";
     }
 
-    /** var 是否（经过拷贝链）等于方法的第几个参数；不是则返回 -1。 */
-    private static int paramIndex(JMethod method, Var var, Map<Var, Var> aliases) {
-        List<Var> params = method.getIR().getParams();
-        Var cur = var;
-        for (int step = 0; step < 8 && cur != null; step++) {
-            int index = params.indexOf(cur);
-            if (index >= 0) {
-                return index;
-            }
-            cur = aliases.get(cur);
+    private void addRead(KeyRead kr) {
+        String sig = kr.kind() + "|" + kr.key() + "|" + kr.pattern() + "|" + kr.hasDefault() + "|" + kr.location();
+        if (dedup.add(sig)) {
+            reads.add(kr);
         }
-        return -1;
-    }
-
-    private static String location(JMethod method, Stmt stmt) {
-        return method.getDeclaringClass().getName() + "#" + method.getName()
-                + ":" + stmt.getLineNumber();
     }
 }

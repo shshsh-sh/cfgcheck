@@ -4,9 +4,18 @@ payment:
 app:
   pool-size: 10
   timeout-ms: 5000
+  cn:
+    endpoint: https://cn.api.example.com
+  servers:
+    - host: 10.0.0.1
+      port: 8080
+db:
+  cn:
+    url: jdbc:postgresql://cn-db:5432/pay
 cache:
   mode: read-through
 feature:
   new-checkout: true
+region: cn
 legacy:
-  gateway: https://pay.example.com
+  gateway: https://old-pay.example.com
